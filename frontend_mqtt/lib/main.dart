@@ -3,9 +3,16 @@ import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
+import 'background_mqtt_service.dart';
 import 'dart:io';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // Initialize background service
+  await BackgroundMQTTService.initializeService();
+
   runApp(const MyApp());
 }
 
@@ -43,6 +50,9 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
   MqttServerClient? _mqttClient;
   MqttConnectionState _connectionState = MqttConnectionState.disconnected;
 
+  // Background Service State
+  bool _isBackgroundServiceRunning = false;
+
   // Notifications
   final FlutterLocalNotificationsPlugin _notificationsPlugin =
       FlutterLocalNotificationsPlugin();
@@ -59,6 +69,8 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
     super.initState();
     _initializeNotifications();
     _loadConfiguration();
+    _checkBackgroundServiceStatus();
+    _setupBackgroundServiceListener();
   }
 
   @override
@@ -129,6 +141,52 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
     await prefs.setInt('broker_port', _brokerPort);
     await prefs.setString('client_id', _clientId);
     await prefs.setString('topic', _topic);
+
+    // Also save for background service
+    await prefs.setString('mqtt_broker_host', _brokerHost);
+    await prefs.setInt('mqtt_broker_port', _brokerPort);
+    await prefs.setString('mqtt_client_id', '${_clientId}_background');
+    await prefs.setString('mqtt_topic', _topic);
+  }
+
+  // Check background service status
+  Future<void> _checkBackgroundServiceStatus() async {
+    final isRunning = await BackgroundMQTTService.isServiceRunning();
+    setState(() {
+      _isBackgroundServiceRunning = isRunning;
+    });
+  }
+
+  // Setup background service listener
+  void _setupBackgroundServiceListener() {
+    final service = FlutterBackgroundService();
+    service.on('mqtt_message_received').listen((event) {
+      if (event != null) {
+        final message = event['message'] as String;
+        final timestamp = event['timestamp'] as String;
+        final parsedTime = DateTime.parse(timestamp);
+
+        setState(() {
+          _receivedMessages.insert(
+            0,
+            '${parsedTime.toString().substring(11, 19)}: $message (Background)',
+          );
+        });
+      }
+    });
+  }
+
+  // Start background service
+  Future<void> _startBackgroundService() async {
+    await _saveConfiguration(); // Ensure config is saved
+    await BackgroundMQTTService.startService();
+    await _checkBackgroundServiceStatus();
+  }
+
+  // Stop background service
+  Future<void> _stopBackgroundService() async {
+    await BackgroundMQTTService.stopService();
+    await _checkBackgroundServiceStatus();
   }
 
   // Connect to MQTT broker with persistent session
@@ -144,7 +202,8 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
     final connMessage = MqttConnectMessage()
         .withClientIdentifier(
           _clientId,
-        ) // Changed from startClean() to persistentSession()
+        )
+        .startClean() // Use a clean session for the foreground
         .withWillQos(MqttQos.atLeastOnce);
     _mqttClient!.connectionMessage = connMessage;
 
@@ -253,12 +312,67 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         title: const Text('MQTT Notifications'),
       ),
-      body: Padding(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            
+            // Background Service Status
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Background Service',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Icon(
+                          _isBackgroundServiceRunning
+                              ? Icons.check_circle
+                              : Icons.error,
+                          color: _isBackgroundServiceRunning
+                              ? Colors.green
+                              : Colors.red,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _isBackgroundServiceRunning ? 'Running' : 'Stopped',
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: !_isBackgroundServiceRunning
+                                ? _startBackgroundService
+                                : null,
+                            child: const Text('Start Background Service'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: ElevatedButton(
+                            onPressed: _isBackgroundServiceRunning
+                                ? _stopBackgroundService
+                                : null,
+                            child: const Text('Stop Background Service'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+
             // Connection Status
             Card(
               child: Padding(
@@ -267,7 +381,7 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Connection Status',
+                      'Foreground Connection Status',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     const SizedBox(height: 8),
@@ -316,7 +430,7 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
                                     MqttConnectionState.disconnected
                                 ? _connectToMQTT
                                 : null,
-                            child: const Text('Connect'),
+                            child: const Text('Connect Foreground'),
                           ),
                         ),
                         const SizedBox(width: 8),
@@ -394,38 +508,37 @@ class _MQTTNotificationAppState extends State<MQTTNotificationApp> {
             const SizedBox(height: 16),
 
             // Received Messages
-            Expanded(
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Received Messages (${_receivedMessages.length})',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 16),
-                      Expanded(
-                        child: _receivedMessages.isEmpty
-                            ? const Center(
-                                child: Text('No messages received yet'),
-                              )
-                            : ListView.builder(
-                                itemCount: _receivedMessages.length,
-                                itemBuilder: (context, index) {
-                                  return Card(
-                                    margin: const EdgeInsets.only(bottom: 8),
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(12.0),
-                                      child: Text(_receivedMessages[index]),
-                                    ),
-                                  );
-                                },
-                              ),
-                      ),
-                    ],
-                  ),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Received Messages (${_receivedMessages.length})',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      height: 300, // Fixed height for the message list
+                      child: _receivedMessages.isEmpty
+                          ? const Center(
+                              child: Text('No messages received yet'),
+                            )
+                          : ListView.builder(
+                              itemCount: _receivedMessages.length,
+                              itemBuilder: (context, index) {
+                                return Card(
+                                  margin: const EdgeInsets.only(bottom: 8),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(12.0),
+                                    child: Text(_receivedMessages[index]),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
                 ),
               ),
             ),
